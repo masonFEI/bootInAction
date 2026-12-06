@@ -502,4 +502,209 @@ gdb -p $(pgrep -f redis-server) -batch -ex "thread apply all bt"
 8. 复制：避免同机部署从节点，排查 `master_link_status` 抖动
 9. 监控告警：`used_cpu_sys` / `used_cpu_user` 增量、QPS、`rejected_connections`、SLOWLOG 条数、`evicted_keys`、`expired_keys`
 
+# 序列化坑（面试高频）
+
+Spring Boot 2.x 的 `RedisTemplate` 默认用 `JdkSerializationRedisSerializer` 序列化 key/value，写进 Redis 的 key 是
+带前缀的二进制乱码（`\xac\xed\x00\x05...`）。标准解法：
+
+- key 用 `StringRedisSerializer`
+- value 按类型选：纯字符串用 `StringRedisSerializer`，对象用 `GenericJackson2JsonRedisSerializer`（能写 class 信息）
+- 或者干脆用 `StringRedisTemplate`，手动 JSON 序列化
+
+另外：`RedisTemplate` 的泛型只是编译期约束，跨类型 `get` 出来会 `ClassCastException`，别指望运行期兜底。
+
+# 五大数据类型总览
+
+| 类型 | 底层结构 | 关键特征 | 典型场景 |
+| --- | --- | --- | --- |
+| String | sds（int / embstr / raw 编码） | 值为字符串，最大 512MB；自增原子 | 缓存、计数器、分布式锁、token、签到位图 |
+| Hash | listpack（小）/ hashtable（大） | field-value 映射，适合对象 | 对象属性、购物车、用户 session |
+| List | quicklist（节点内是 listpack） | 有序、可重复、双端操作 | 简易消息队列、栈、最近 N 条 |
+| Set | intset / listpack / hashtable | 无序、不可重复 | 去重、标签、共同好友、抽奖 |
+| ZSet | listpack（小）/ skiplist + hashtable（大） | member 唯一 + score 排序 | 排行榜、延迟/优先队列、范围统计 |
+
+## 1. String
+
+底层：Redis 3.2 起统一用 **SDS**（Simple Dynamic String），不再是 C 的裸字符串。三种编码：
+
+| 编码 | 条件 | 长度 |
+| --- | --- | --- |
+| int | 能解析成整数 | 整型直接存 `long long` |
+| embstr | 长度 ≤ 44 | SDS + 分配器合并，一次 malloc |
+| raw | 长度 > 44 | 单独分配 |
+
+常用命令：
+
+```bash
+SET key value [EX 秒] [PX 毫秒] [NX|XX]
+GET key / GETSET key value / APPEND key value
+INCR key / DECR key / INCRBY key n / INCRBYFLOAT key 0.5
+SETNX key value / MSET k1 v1 k2 v2 / MGET k1 k2
+SETEX key 10 value / PSETEX key 10000 value
+GETRANGE key 0 -1 / SETRANGE key 0 "xx"
+```
+
+用法：
+
+- **缓存对象**：value 存 JSON 字符串
+- **计数器**：`INCR` 是原子的，比"读出来 +1 + 写回去"安全；配合 `EXPIRE` 做限时计数
+- **分布式锁**：`SET lock:xx NX PX 30000` + Lua 脚本校验 UUID 释放（见 redis笔记.md 的分布式锁章节）
+- **限流**：`INCR` + `EXPIRE`，或 Lua 令牌桶
+- **签到 / 布尔标记**：底层是 String，用 `SETBIT` / `BITCOUNT` 实现位图，比 Hash 省内存
+- **共享 session**：`SETSESSID` 存登录态
+
+坑：
+
+- `INCR` 作用在非数字 value 上会报错，不是返回 0
+- `SET key v EX 10` 和 `SETEX` 都能设 TTL，但 `SET` 多值能一次带上过期参数，`SETEX` 不能设 NX
+- 大 value（几百 KB）会成为大 key，读写都慢
+
+## 2. Hash
+
+底层：Redis 3.2 起小 Hash 用 **listpack**（连续内存），大 Hash 用 **hashtable**。切换阈值
+`hash-max-listpack-entries`（默认 128）、`hash-max-listpack-value`（默认 64）。
+
+常用命令：
+
+```bash
+HSET key field value [field value ...]     # 6.2 前是 HMSET，已废弃
+HGET key field / HGETALL key / HDEL key field
+HEXISTS key field / HLEN key
+HINCRBY key field n / HSTRLEN key field
+HSCAN key cursor [MATCH pattern] [COUNT n]
+```
+
+用法：
+
+- **对象存储**：field=属性名，value=属性值，比整个对象 JSON 序列化更省内存、改单字段不用重写全部
+- **购物车**：field=skuId，value=数量/规格；加购 `HINCRBY`，删除 `HDEL`
+- **用户信息 / session 详情**
+
+坑：
+
+- **`HGETALL` 会一次拉出全部 field**，大 Hash 上是阻塞命令（O(N)）→ 大 Hash 用 `HSCAN` 游标分批取
+- Hash 只能给**整个 key** 设 TTL，不能给单个 field 设（Redis 7.4 才有 `HEXPIRE` 字段级过期）
+- Hash 内部无序，`HGETALL` 返回顺序不保证，要有序用 ZSet
+
+## 3. List
+
+底层：Redis 3.2 起是 **quicklist**（链表节点 + 节点内部用 listpack 存元素，兼顾内存与操作效率），
+早期是 ziplist。
+
+常用命令：
+
+```bash
+LPUSH key v [v ...] / RPUSH key v [v ...]
+LPOP key [count] / RPOP key [count]
+LRANGE key start stop / LLEN key
+LTRIM key start stop / LREM key count value
+LINSERT key BEFORE|AFTER pivot value
+BRPOP key timeout / BLMOVE src dst LEFT RIGHT timeout
+```
+
+用法：
+
+- **简易消息队列**：`LPUSH` 生产 + `BRPOP` 消费（`BRPOP` 阻塞且天然 FIFO）
+- **栈**：`LPUSH` + `LPOP`
+- **最近 N 条 / 时间线**：`LPUSH` + `LTRIM key 0 99` 固定长度
+- **任务队列**：Redis 6.2+ 可用 `BLMOVE`/`BLMPOP` 做更可靠的转移
+
+坑：
+
+- List 里每个元素是独立字符串，**改一个元素要重写整个 list**
+- 元素多或单元素大 → 大 key，`LRANGE key 0 -1` 直接阻塞（redis笔记.md 的"大 key"排查表里点名了）
+- `LREM` / `LPOS` 是 O(N)，别在长列表上频繁调用
+- 只有 List 能做阻塞队列，Hash/Set/ZSet 的元素取出都是非阻塞的
+
+## 4. Set
+
+底层三种：
+
+| 编码 | 条件 |
+| --- | --- |
+| intset | 全部元素是整数、个数 ≤ `set-max-intset-entries`（默认 512）、值在 int64 范围内 |
+| listpack | Redis 7.2+：非整数但元素少且短（`set-max-listpack-entries` 默认 128） |
+| hashtable | 其余情况（Redis 7.2 之前非整数集合直接是 hashtable） |
+
+常用命令：
+
+```bash
+SADD key member [member ...] / SREM key member
+SISMEMBER key member / SCARD key / SMEMBERS key
+SINTER key1 key2 / SUNION key1 key2 / SDIFF key1 key2
+SINTERSTORE dest key1 key2 / SRANDMEMBER key [count] / SPOP key [count]
+```
+
+用法：
+
+- **去重**：`SADD` 天然幂等
+- **共同好友 / 共同关注**：`SINTER`，社交场景标配
+- **标签**：给用户打标，`SADD user:1:tags 音乐 运动`
+- **抽奖**：`SPOP key` 随机弹出并删除成员
+- **已读用户集合**：`SADD msg:1:read u1 u2`，`SCARD` 就是已读人数（但用户重复读多条消息会重复计数）
+
+坑：
+
+- `SMEMBERS` / `SINTER` 在大集合上是 O(N) 甚至 O(N×M) 阻塞命令 → 生产用 `SSCAN` 或改用 ZSet 范围查询
+- Set 无序无分页位置概念，排序统计要靠 ZSet
+- 集合运算要求同 slot（Cluster 下 `SINTER` 多 key 必须用 hash tag）
+
+## 5. ZSet（Sorted Set）
+
+底层：小 ZSet 用 **listpack**（`zset-max-listpack-entries` 默认 128、`zset-max-listpack-value` 默认 64）；
+大 ZSet 用 **skiplist（跳表，负责排序）+ hashtable（按 member 查 score）双结构**，Redis 3.0 起如此，
+更早是手写红黑树。
+
+常用命令：
+
+```bash
+ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member [score member ...]
+ZSCORE key member / ZINCRBY key n member / ZMSCORE key m1 m2      # ZMSCORE 需 6.2+
+ZRANGE key start stop [WITHSCORES] / ZREVRANGE key start stop WITHSCORES
+ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]
+ZREVRANGEBYSCORE key max min [WITHSCORES] [LIMIT offset count]
+ZCOUNT key min max / ZRANK key member / ZREVRANK key member
+ZPOPMIN key [count] / ZPOPMAX key [count] / BZPOPMIN key timeout
+ZREMRANGEBYSCORE key min max / ZUNIONSTORE dest numkeys key ... [WEIGHTS ...]
+```
+
+用法：
+
+- **排行榜**：`ZADD rank:score score userId` + `ZREVRANGE rank:score 0 9 WITHSCORES`（Redis 官方排行榜教程就是这个）
+- **延迟队列 / 优先队列**：score = 到期时间戳或 `优先级 × 1e12 + 入队序号`；取出要用 Lua 脚本做"查到期 + 删除"的原子操作
+- **范围统计**：`ZCOUNT key 120 +inf` 一条命令算出"分数 ≥ 120 的人数"
+- **已读/未读统计**：`im:grp:read:{groupId}` 一个 ZSet（member=用户ID，score=已读到的最大消息序号），
+  未读数 = `最新seq - ZSCORE`，已读人数 = `ZCOUNT`，用 `ZADD GT` 保证乱序回执不回退
+
+坑：
+
+- **score 是 double，整数精确到 2^53**（约 9.007e15）：毫秒时间戳（1.8e12）安全，**雪花 ID（1e18）不安全**，
+  排序会错乱 → 要用"群内自增序号"这类小整数
+- `ZRANGEBYSCORE` 是**闭区间**，开区间得分值写成 `(100`；区间上限 `+inf`、下限 `-inf`
+- `ZPOPMIN` 是 **pop 语义（取出并删除）**，不是 peek；`ZPOPMAX` 取最大
+- 同 score 时按 member 字典序排 → 需要稳定顺序就把序号编进 score
+- `ZPOPMIN` 取出后消息就丢了，要可靠性得配 `processing` / `dead` 两段式或改用 Stream
+- 大 ZSet 上 `ZRANGE key 0 -1` 同样是阻塞命令
+
+## 编码切换参数速查
+
+Redis 7.0 起把 `ziplist` 相关配置改名为 `listpack`，旧名仍兼容：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `hash-max-listpack-entries` / `-value` | 128 / 64 | Hash 从 listpack 转 hashtable 的阈值 |
+| `set-max-listpack-entries` / `-value` | 128 / 64 | Set 小集合用 listpack 的阈值（7.2+） |
+| `set-max-intset-entries` | 512 | 整数集合用 intset 的上限 |
+| `zset-max-listpack-entries` / `-value` | 128 / 64 | ZSet 从 listpack 转 skiplist 的阈值 |
+| `list-max-listpack-size` | 128 | quicklist 每个节点最多存多少元素 |
+
+## 选型一句话
+
+- 存一个值 → String；存一个对象的多个字段 → Hash
+- 要顺序、要重复、要能阻塞弹出 → List
+- 要去重、要集合运算 → Set
+- 要排序/要按分数范围查/要做队列优先级 → ZSet
+- 要可靠消费（ack、消费组、回放）→ Redis Stream，而不是 List/ZSet 手搓
+
+
 
