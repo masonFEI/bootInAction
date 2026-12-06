@@ -300,3 +300,206 @@ a上锁后，服务器卡顿，然后自动释放；等反应过来后，会有�
 
 redis6依然是单线程（执行命令的部分）+ 多路IO复用
 
+# Redis CPU 飙高排查
+
+CPU 飙高本质上是"单线程执行命令"被塞满，或者后台线程 / 系统调用抢了资源。排查按下面的顺序走：
+
+## 第 0 步：确认是 Redis 自身的 CPU，还是宿主机 / 容器的问题
+
+```bash
+top -H -p $(pgrep -f redis-server)          # 线程级 CPU，看是不是 io-threads
+pidstat -p $(pgrep -f redis-server) -t 1 5   # 同上，看 r/s 上下文切换
+vmstat 1 5                                  # si/so 换页、wa 等待
+```
+
+- 容器场景先看是否被 CPU limit 节流（表现为 throttling，而不是真 100%）
+- Redis 6+ 开 `io-threads` 后，CPU 会摊到多个 IO 线程上，`top` 里看到多条 redis 线程是正常的
+
+## 第 1 步：取 Redis 内部数据（看增量，不看绝对值）
+
+```bash
+redis-cli INFO cpu
+redis-cli INFO stats
+```
+
+`INFO cpu` 的字段是**进程启动以来的累计秒数**，必须采两次做差才算出当前谁在烧：
+
+| 字段 | 含义 | 判读 |
+| --- | --- | --- |
+| used_cpu_user | 用户态累计秒数 | 命令执行、脚本、哈希计算 |
+| used_cpu_sys | 内核态累计秒数 | 网络收发、磁盘 IO、fork |
+| used_cpu_sys_children / used_cpu_user_children | fork 出的子进程（RDB / AOF / 复制）耗时 | 持续上涨 → 持久化或复制在烧 CPU |
+
+`INFO stats` 关键字段：
+
+| 字段 | 判读 |
+| --- | --- |
+| instantaneous_ops_per_sec | 当前 QPS，看有没有流量尖峰 |
+| total_commands_processed | 累计命令数 |
+| rejected_connections | 连接被拒 → 连接风暴 |
+| expired_keys | 过期删除量，突增 → 过期清理洪峰 |
+| evicted_keys | 淘汰量，持续涨 → 内存不够在疯狂淘汰 |
+| sync_full / sync_partial | 全量 / 部分同步次数 |
+
+**分叉判断**：QPS 高 → 大概率是命令本身太重或量太大；QPS 不高但 CPU 高 → 大大概率是后台任务（持久化、过期清理、淘汰、复制），或者大量慢客户端。
+
+## 第 2 步：定位到具体命令
+
+```bash
+redis-cli INFO commandstats | sort -t'=' -k3 -rn | head -20
+redis-cli SLOWLOG GET 20
+redis-cli LATENCY LATEST
+redis-cli LATENCY DOCTOR
+```
+
+- `INFO commandstats` 里 `cmdstat_xxx:calls=... ,usec=... ,usec_per_call=...`，`usec_per_call` 大的命令是重点
+- SLOWLOG 只记录**命令执行时间**超过 `slowlog-log-slower-than`（默认 10000 微秒 = 10ms）的命令，**不含网络等待时间**
+- 临时调低阈值：`CONFIG SET slowlog-log-slower-than 1000`（单位微秒）；`CONFIG GET slowlog-max-len`（默认 128 条）
+- LATENCY 监控要先 `CONFIG SET latency-monitor-threshold 5`（毫秒）打开
+- 命令统计同样是累计值，要连续采两次做差
+
+## 第 3 步：按原因分类定位
+
+### 3.1 大 key / 大集合
+
+```bash
+redis-cli --bigkeys -i 0.1      # 元素最多的 key
+redis-cli --memkeys -i 0.1      # 占用内存最多的 key
+redis-cli --hotkeys             # 最热 key，要求 maxmemory-policy 为 LFU
+redis-cli MEMORY USAGE <key>
+redis-cli OBJECT ENCODING <key>
+```
+
+典型触发命令：
+
+| 命令 | 危险原因 |
+| --- | --- |
+| `KEYS *` | 全库遍历，O(N) 且阻塞主线程 |
+| `HGETALL` / `SMEMBERS` / `LRANGE key 0 -1` / `ZRANGE key 0 -1` | 一次拉出整个大集合 |
+| `SORT ... BY ... GET` | 带外部排序 / 取值的 SORT 极重 |
+| `SINTERSTORE` / `ZUNIONSTORE` 多 key | 数据量随 key 数平方增长 |
+| `SCAN` COUNT 过大 | COUNT 太大会退化成大扫描 |
+
+### 3.2 Lua 脚本阻塞
+
+- 脚本执行期间 Redis **完全不处理其他命令**，脚本里 `KEYS *` 或遍历大集合就是灾难
+- 用 `SLOWLOG GET 20` 找 `eval`；脚本必须短、快、不遍历大 key
+
+### 3.3 过期删除洪峰
+
+- `expired_keys` 短时间暴增 → 大量 key 同时到期，`activeExpireCycle` 疯狂采样删除
+- 典型场景：批量写入统一 TTL、缓存集中失效
+- 相关：`CONFIG GET hz`（默认 10）、`CONFIG GET active-expire-effort`
+
+### 3.4 淘汰风暴
+
+- `evicted_keys` 持续增长 + `used_memory` 贴着 `maxmemory`
+- 每次淘汰要采样 `maxmemory-samples` 个候选（默认 5），key 越多淘汰越频繁，开销越大
+- 相关：`CONFIG GET maxmemory-samples`、`maxmemory-eviction-tenacity`（Redis 7，调大更急于腾内存 → 更耗 CPU）
+
+### 3.5 持久化 fork / COW
+
+```bash
+redis-cli INFO persistence
+```
+
+| 字段 | 判读 |
+| --- | --- |
+| rdb_bgsave_in_progress / aof_rewrite_in_progress | 是否正在后台写盘 |
+| current_cow_size | fork 后写时复制的内存量，很大说明数据集大 |
+| rdb_last_bgsave_status / aof_last_write_status | 写盘是否出错 |
+
+- fork 瞬间会短暂阻塞主线程；数据量大时 fork + COW 是**周期性 CPU 尖刺**最常见的原因
+- 配套：`vm.overcommit_memory` 建议设为 1；**关闭 THP**（`transparent_hugepage=0`）能明显降低延迟抖动
+- 排查周期性尖刺时，用 `INFO persistence` 配合时间戳对齐
+
+### 3.6 主从复制 / 全量同步
+
+```bash
+redis-cli INFO replication
+```
+
+- `sync_full` 次数多、`master_link_status` 反复 down/up → 复制反复重建，每次都是 fork + 全量传输
+- 从节点 `rdb_bgsave_in_progress` 也在烧 CPU
+- 同机部署时 `repl-diskless-sync` 的 IO 争抢更明显
+
+### 3.7 集群模式
+
+```bash
+redis-cli CLUSTER INFO
+redis-cli CLUSTER NODES
+```
+
+- `cluster_enabled` 为 1 时，每个节点还要跑 cluster bus（gossip）开销
+- 大 key 的 slot 迁移（`CLUSTER SETSLOT ... MIGRATING`）期间源节点和目标节点 CPU 一起飙
+- 客户端没缓存槽位映射、不断收到 `MOVED` / `ASK` 重定向 → 大量无效往返
+
+### 3.8 客户端与网络
+
+```bash
+redis-cli INFO clients
+redis-cli CLIENT LIST
+```
+
+- `connected_clients` 异常多、`blocked_clients` 不为 0
+- `client_longest_output_list` / `client_recent_max_output_buffer` 大 → 慢客户端把 Redis 卡在写 socket 上
+- `client-unblock-on-timeout no` 时，客户端已超时但连接不释放，Redis 还在给它写数据
+- 相关：`CONFIG GET client-output-buffer-limit`
+
+### 3.9 流量尖峰
+
+- `instantaneous_ops_per_sec` 曲线出现尖峰 → 多半是**缓存失效雪崩**或**定时任务批量请求**
+- 排查应用侧定时任务、批量预热、上游突发重试
+
+## 第 4 步：确认到底是谁在执行命令（终极定位）
+
+```bash
+# 火焰图，最直接
+perf record -F 99 -g -p $(pgrep -f redis-server) -- sleep 30
+perf script -i perf.data > perf.out
+
+# 轻量替代：直接看线程栈
+gdb -p $(pgrep -f redis-server) -batch -ex "thread apply all bt"
+```
+
+火焰图里重点看这些符号：
+
+| 符号 | 指向的问题 |
+| --- | --- |
+| `call` / `executeCommand` | 命令执行太重 → 回到 3.1 / 3.2 |
+| `activeExpireCycle` | 过期洪峰 → 3.3 |
+| `performEvictions` | 淘汰风暴 → 3.4 |
+| `rdbSave` / `rewriteAppendOnlyFile` | 持久化 → 3.5 |
+| `writeToClient` / `sendReply` | 慢客户端 / 输出缓冲 → 3.8 |
+| `readQueryFromClient` / `connRead` | 网络 IO |
+
+> Redis 6+ 的 io-threads **只处理网络读写，命令执行仍在主线程**，命令重的话 IO 线程救不了。
+
+## 排查速查表
+
+| 现象 | 首要怀疑 | 下一步 |
+| --- | --- | --- |
+| CPU 高 + QPS 高 | 慢命令 / 大 key / 脚本 | `INFO commandstats` + SLOWLOG + `--bigkeys` |
+| CPU 高 + QPS 低 | 后台任务 | `INFO persistence` / `replication` / `expired_keys` / `evicted_keys` |
+| CPU 周期性尖刺 | fork / AOF rewrite / 定时任务 | `INFO persistence` 对齐时间戳 |
+| CPU 高 + used_cpu_sys 占比高 | 网络 / IO / COW | `CLIENT LIST` + `current_cow_size` |
+| 延迟尖刺但 CPU 不高 | swap / GC / THP / 宿主机争抢 | vmstat、THP、容器 limit |
+
+## 应急处置
+
+- 先止血再定位：限流、关掉非核心功能、必要时 `CONFIG SET appendonly no` 暂停 AOF 重写
+- 慢日志定位到命令后，先在应用侧禁掉（如 `KEYS *`），比改 Redis 更快
+
+## 长期优化
+
+1. 禁用危险命令：`rename-command KEYS ""`、`rename-command FLUSHALL ""`
+2. 业务侧全部改用 `SCAN`（带合理 COUNT）替代 `KEYS *`
+3. 拆大 key：大 hash 拆成多个小 hash，大集合分片
+4. Lua 脚本禁止遍历大集合，严格控制执行时间
+5. TTL 加随机抖动避免集中失效；删除大 key 用 `UNLINK`（或开启 `lazyfree-lazy-*`）
+6. 调优 `hz`、`maxmemory-samples`、`maxmemory-eviction-tenacity`
+7. 持久化：避开高峰、关 THP、`vm.overcommit_memory=1`
+8. 复制：避免同机部署从节点，排查 `master_link_status` 抖动
+9. 监控告警：`used_cpu_sys` / `used_cpu_user` 增量、QPS、`rejected_connections`、SLOWLOG 条数、`evicted_keys`、`expired_keys`
+
+
