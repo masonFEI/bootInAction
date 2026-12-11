@@ -652,8 +652,20 @@ SINTERSTORE dest key1 key2 / SRANDMEMBER key [count] / SPOP key [count]
 ## 5. ZSet（Sorted Set）
 
 底层：小 ZSet 用 **listpack**（`zset-max-listpack-entries` 默认 128、`zset-max-listpack-value` 默认 64）；
-大 ZSet 用 **skiplist（跳表，负责排序）+ hashtable（按 member 查 score）双结构**，Redis 3.0 起如此，
-更早是手写红黑树。
+大 ZSet 用 **skiplist（跳表，负责排序）+ hashtable（按 member 查 score）双结构**。
+
+> **版本沿革（已核对官方源码，不是 3.0 才开始，也从不是红黑树）**
+>
+> | 版本 | 实际情况 |
+> | --- | --- |
+> | 1.2 / 1.3 | 引入 zset 起就是「跳表 + 哈希表」。1.3.10 的 `redis.c` 里 `zset` 已是 `dict *dict; zskiplist *zsl;` |
+> | 2.0 | 同上，代码仍在单个 `redis.c` 里 |
+> | 2.2 | 跳表代码拆到独立文件 `t_zset.c` |
+> | 2.4 | 引入 ziplist 小编码（阈值 `zset-max-ziplist-entries/value`） |
+> | 7.0 | ziplist 全面改名为 listpack（Hash/Set/ZSet 一起） |
+>
+> 跳表本身是 William Pugh《Skip Lists: A Probabilistic Alternative to Balanced Trees》
+> 的 C 翻译版，Redis 从没为 zset 写过红黑树。
 
 常用命令：
 
@@ -685,6 +697,106 @@ ZREMRANGEBYSCORE key min max / ZUNIONSTORE dest numkeys key ... [WEIGHTS ...]
 - 同 score 时按 member 字典序排 → 需要稳定顺序就把序号编进 score
 - `ZPOPMIN` 取出后消息就丢了，要可靠性得配 `processing` / `dead` 两段式或改用 Stream
 - 大 ZSet 上 `ZRANGE key 0 -1` 同样是阻塞命令
+
+### 跳表是怎么实现的（对照 `t_zset.c` / `server.h` 源码）
+
+**1. 数据结构（server.h）**
+
+```c
+#define ZSKIPLIST_MAXLEVEL 32   /* 够放 2^64 个元素 */
+#define ZSKIPLIST_P 0.25        /* 每层晋升概率 1/4 */
+#define ZSKIPLIST_MAX_SEARCH 10 /* 范围查询时小 offset 走逐节点跳的界限 */
+
+typedef struct zskiplistNode {
+    sds ele;                       // member 字符串
+    double score;                  // 分值
+    struct zskiplistNode *backward; // 仅 level 0 有：前驱指针（支持 ZREVRANGE）
+    struct zskiplistLevel {
+        struct zskiplistNode *forward; // 本层后继
+        unsigned long span;            // 本跳跨过了多少个 level0 节点
+    } level[];                     // 柔性数组，节点各有几层就有几项
+} zskiplistNode;
+
+typedef struct zskiplist {
+    struct zskiplistNode *header, *tail;
+    unsigned long length;
+    int level;
+} zskiplist;
+
+typedef struct zset {
+    dict *dict;        // member -> score，O(1) 精确查
+    zskiplist *zsl;    // (score, member) 有序，O(log N) 范围查
+} zset;
+```
+
+关键点：
+
+- **`level[0]` 是底层完整链表**，上层是"快速车道"索引；`header` 是哨兵节点（ele=NULL、score=0、
+  持有全部 32 层的 forward/span），`tail` 指向最后一个节点。
+- **span 是 Redis 跳表的灵魂**：每个 forward 指针记着"这一跳跨过多少个底层节点"，
+  于是 **排名（ZRANK）不用逐个数节点**，累加 span 即可 → O(log N)。
+- **backward 只在 level 0 存在**，所以底层其实是双向链表，ZREVRANGE / ZREVRANGEBYSCORE
+  能从 tail 往回走，不用每次从头定位。
+- **dict 的 value 不是 score 的拷贝，而是 `&znode->score`**（指向跳表节点里的那个 double），
+  两边共享同一份分值，不会出现"改了一处另一处没改"的不一致。
+- **member 的 SDS 字符串也是共享的**（dict 的 key 和跳表的 ele 指向同一块 sds），
+  源码注释明确说：字典没有 value 释放函数，SDS 只在 `zslFreeNode()` 里释放，
+  所以删除顺序固定为「先从 dict 删，再从 skiplist 删」。
+- **比较规则**：先比 score，score 相同时比 member 的字典序（`sdscmp`），
+  这就是"同分按 member 字典序"这条规则的代码出处。
+
+**2. 随机层高：不用平衡树的原因**
+
+```c
+int zslRandomLevel(void) {
+    static const int threshold = ZSKIPLIST_P * RAND_MAX;
+    int level = 1;
+    while (random() < threshold) level += 1;   // 以 1/4 概率再升一层
+    return level;                                // 上限 32
+}
+```
+
+层数**插入时一次随机决定，之后永不改变** → 不需要旋转/变色/rebalance，
+这是跳表比红黑树好维护的根本原因；期望查找/插入/删除 O(log N)。
+（老版本 1.3.x 是 `while ((random()&0xFFFF) < (ZSKIPLIST_P * 0xFFFF)) level += 1;`，
+另外 1.x 的节点用 `forward[]`/`span[]` 两个独立数组，2.x 之后改成 `level[]` 柔性数组。）
+
+**3. 插入 `zslInsert()` 四步走**
+
+1. 从最高层往下找插入位置，用 `update[ZSKIPLIST_MAXLEVEL]` 数组记录**每一层的前驱节点**，
+   同时用 `rank[]` 累加 span 记住每层跨过的排名；
+2. 随机出新节点的层数 `level`，若超过当前跳表最大高度就扩层（新增层的前驱指向 header，
+   span 设为当前长度）；
+3. 逐层接入：`x->level[i].forward = update[i]->level[i].forward;`
+   `update[i]->level[i].forward = x;` 并按 `rank[0]-rank[i]` 重新计算双方的 span；
+4. 维护 `backward` 和 `tail`，`length++`。
+
+删除 `zslDeleteNode()` 是逆操作：同样按层修正 span（指向被删节点的那层 `span += x->span - 1`，
+其他层 `span -= 1`），并修 backward/tail，最后收缩跳表高度。
+
+**4. 为什么 ZADD/ZINCRBY 改分值时不重建节点**
+
+`zslUpdateScore()` 先判断新分值是否仍落在原位（前驱 score < newscore < 后继 score）：
+- **还在原位** → 直接改 `x->score`，一个节点都不用动；
+- **位置变了** → 才 `zslDeleteNode()` + `zslInsert()` 重新插一次（Redis 7 用的是这条路径）。
+
+**5. 排行榜命令怎么落到这两个结构上**
+
+| 命令 | 走哪个结构 | 复杂度 |
+| --- | --- | --- |
+| `ZSCORE` | dict 直接查 | O(1) |
+| `ZADD` / `ZINCRBY` | dict 判存在 + 跳表插/改 | O(log N) |
+| `ZRANGE` 按下标 | 跳表 + span 定位起点，再沿 level0 走 | O(log N + M) |
+| `ZRANK` / `ZREVRANK` | dict 拿 score，再 `zslGetRank()` 累加 span | O(log N) |
+| `ZRANGEBYSCORE` | 跳表按 score 定位区间首尾，再遍历 | O(log N + M) |
+| `ZCOUNT` | 跳表定位后只数不返回 | O(log N) |
+
+**6. 内存代价**
+
+每个节点 = SDS 头 + score(8B) + backward(8B) + 每层 (forward 8B + span 8B)。
+平均层数 = 1/(1-P) = 1.33（P=0.25），即每节点平均约 1.33×16B ≈ 21B 的指针开销，
+再加上 dict 那份 entry —— 这就是"用内存换查询复杂度"的账，
+也是小 ZSet 宁可走 listpack 也不开跳表的原因。
 
 ## 编码切换参数速查
 
